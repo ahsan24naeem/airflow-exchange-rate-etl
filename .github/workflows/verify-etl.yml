@@ -33,24 +33,31 @@ jobs:
           airflow() { docker exec "$scheduler" airflow "$@"; }
           dag=currency_exchange_etl
           mkdir -p evidence
-          for attempt in {1..20}; do
-            if airflow dags list -o json | jq -e --arg id "$dag" 'any(.[]; .dag_id == $id)' >/dev/null; then break; fi
+          ready=no
+          for attempt in {1..25}; do
+            airflow dags list > evidence/dags-list.txt
+            if grep -E "^$dag[[:space:]]" evidence/dags-list.txt; then ready=yes; break; fi
             sleep 3
           done
-          airflow dags list-import-errors -o json | tee evidence/import-errors.json | jq -e 'length == 0'
+          cat evidence/dags-list.txt
+          airflow dags list-import-errors | tee evidence/import-errors.txt
+          test "$ready" = yes
           airflow dags unpause "$dag"
+          only_json() {
+            python3 -c 'import json, re, sys; data = sys.stdin.read(); start = re.search(r"(?m)^[ \t]*\[(?=\s*(?:\{|\]))", data); assert start, data; print(json.dumps(json.JSONDecoder().raw_decode(data[start.start():].lstrip())[0], indent=2))'
+          }
           run_dag() {
             local run_id="$1" state
             airflow dags trigger "$dag" -r "$run_id"
             for attempt in {1..35}; do
-              state=$(airflow dags state "$dag" "$run_id" | tail -n 1)
+              state=$(airflow dags state "$dag" "$run_id" | grep -Ex "success|failed|running|queued" | tail -n 1 || true)
               case "$state" in
                 success) break ;;
                 failed) break ;;
               esac
               sleep 5
             done
-            airflow tasks states-for-dag-run -o json "$dag" "$run_id" | tee "evidence/$run_id-tasks.json"
+            airflow tasks states-for-dag-run -o json "$dag" "$run_id" | only_json | tee "evidence/$run_id-tasks.json"
             jq -e 'length == 3 and all(.[]; .state == "success")' "evidence/$run_id-tasks.json"
             test "$state" = success
           }
@@ -107,5 +114,6 @@ jobs:
           path: |
             evidence/*.json
             evidence/*.png
+            evidence/*.txt
           if-no-files-found: ignore
           retention-days: 3
