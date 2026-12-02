@@ -1,0 +1,60 @@
+services:
+  scheduler:
+    networks:
+      - airflow
+      - fx_data
+    environment:
+      FX_MONGO_HOST: mongodb
+      FX_MONGO_USER: ${FX_MONGO_USER:?Set FX_MONGO_USER}
+      FX_MONGO_PASSWORD: ${FX_MONGO_PASSWORD:?Set FX_MONGO_PASSWORD}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+
+  mongodb:
+    image: mongo:7.0.39
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${FX_MONGO_USER:?Set FX_MONGO_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${FX_MONGO_PASSWORD:?Set FX_MONGO_PASSWORD}
+    networks:
+      - fx_data
+    volumes:
+      - fx_mongo_data:/data/db
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --host mongodb --port 27017
+          --username "$${MONGO_INITDB_ROOT_USERNAME}"
+          --password "$${MONGO_INITDB_ROOT_PASSWORD}"
+          --authenticationDatabase admin
+          --eval 'if (!db.adminCommand({ping: 1}).ok) quit(1)'
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mongo-express:
+    image: mongo-express:1.0.2
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      ME_CONFIG_MONGODB_URL: mongodb://${FX_MONGO_USER:?Set FX_MONGO_USER}:${FX_MONGO_PASSWORD:?Set FX_MONGO_PASSWORD}@mongodb:27017/?authSource=admin
+      ME_CONFIG_MONGODB_ENABLE_ADMIN: "true"
+      ME_CONFIG_BASICAUTH: "true"
+      ME_CONFIG_BASICAUTH_USERNAME: ${FX_EXPRESS_USER:?Set FX_EXPRESS_USER}
+      ME_CONFIG_BASICAUTH_PASSWORD: ${FX_EXPRESS_PASSWORD:?Set FX_EXPRESS_PASSWORD}
+    networks:
+      - fx_data
+    ports:
+      - "127.0.0.1:8081:8081"
+
+networks:
+  fx_data:
+    driver: bridge
+
+volumes:
+  fx_mongo_data:
+    driver: local
