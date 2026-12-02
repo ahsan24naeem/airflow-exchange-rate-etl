@@ -81,6 +81,7 @@ jobs:
           set +a
           python3 - <<'PY'
           import os
+          import re
           from shutil import which
           from playwright.sync_api import sync_playwright
 
@@ -94,9 +95,20 @@ jobs:
               mongo.get_by_text("exchange_rates", exact=True).first.wait_for(timeout=10000)
               mongo.screenshot(path="evidence/mongo-express.png")
               airflow = browser.new_page(viewport={"width": 1440, "height": 950})
-              airflow.goto("http://127.0.0.1:8080/dags/currency_exchange_etl/runs/manual__verify_repeat", wait_until="networkidle")
-              airflow.get_by_text("load_data_into_mongodb", exact=True).first.wait_for(timeout=10000)
+              origin = "http://localhost:8080"
+              airflow.goto(origin + "/", wait_until="domcontentloaded")
+              airflow.get_by_text("Dags", exact=True).first.wait_for(timeout=25000)
+              run = origin + "/dags/currency_exchange_etl/runs/manual__verify_repeat"
+              airflow.goto(run, wait_until="domcontentloaded")
+              try:
+                  airflow.get_by_text(re.compile(r"load[ _]data[ _]into[ _]mongodb", re.I)).first.wait_for(timeout=25000)
+              except Exception:
+                  print(airflow.url, airflow.locator("body").inner_text()[:1000])
+                  raise
               airflow.screenshot(path="evidence/airflow.png")
+              airflow.goto(run + "/tasks/transform_exchange_rate_data/xcom", wait_until="domcontentloaded")
+              airflow.get_by_text("normalized_exchange_rates", exact=False).first.wait_for(timeout=15000)
+              airflow.screenshot(path="evidence/xcom.png")
           PY
       - name: Show service status on failure
         if: failure()
