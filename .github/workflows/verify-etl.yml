@@ -1,0 +1,111 @@
+name: Verify live ETL
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/verify-etl.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astronomer/setup-astro-cli@v0.0.1
+        with:
+          version: '1.45.0'
+      - name: Start Astro and verify two live DAG runs
+        run: |
+          set -euo pipefail
+          cp .env.example .env
+          set -a
+          . ./.env
+          set +a
+          astro dev start
+          astro dev ps
+          scheduler=$(docker ps -q --filter label=com.docker.compose.service=scheduler)
+          mongo=$(docker ps -q --filter label=com.docker.compose.service=mongodb)
+          test -n "$scheduler" && test -n "$mongo"
+          airflow() { docker exec "$scheduler" airflow "$@"; }
+          dag=currency_exchange_etl
+          mkdir -p evidence
+          for attempt in {1..20}; do
+            if airflow dags list -o json | jq -e --arg id "$dag" 'any(.[]; .dag_id == $id)' >/dev/null; then break; fi
+            sleep 3
+          done
+          airflow dags list-import-errors -o json | tee evidence/import-errors.json | jq -e 'length == 0'
+          airflow dags unpause "$dag"
+          run_dag() {
+            local run_id="$1" state
+            airflow dags trigger "$dag" -r "$run_id"
+            for attempt in {1..35}; do
+              state=$(airflow dags state "$dag" "$run_id" | tail -n 1)
+              case "$state" in
+                success) break ;;
+                failed) break ;;
+              esac
+              sleep 5
+            done
+            airflow tasks states-for-dag-run -o json "$dag" "$run_id" | tee "evidence/$run_id-tasks.json"
+            jq -e 'length == 3 and all(.[]; .state == "success")' "evidence/$run_id-tasks.json"
+            test "$state" = success
+          }
+          query_mongo() {
+            docker exec "$mongo" mongosh --quiet --username "$FX_MONGO_USER" --password "$FX_MONGO_PASSWORD" --authenticationDatabase admin --eval 'JSON.stringify(db.getSiblingDB("currency_etl").exchange_rates.find({}, {_id: 0}).sort({target_currency: 1, rate_date: 1}).toArray())'
+          }
+          run_dag manual__verify_first
+          query_mongo | tee evidence/first.json
+          run_dag manual__verify_repeat
+          query_mongo | tee evidence/repeat.json
+          jq -e 'length == 3 and ([.[].target_currency] | sort == ["GBP", "JPY", "USD"])' evidence/repeat.json
+          jq -s -e 'def keys_for_rates: map([.base_currency,.target_currency,.rate_date]); (.[0] | keys_for_rates) == (.[1] | keys_for_rates)' evidence/first.json evidence/repeat.json
+          curl --fail --silent --show-error --retry 6 -u "$FX_EXPRESS_USER:$FX_EXPRESS_PASSWORD" http://127.0.0.1:8081/db/currency_etl/exchange_rates -o evidence/mongo-express.html
+          echo 'Both runs succeeded. MongoDB has three stored records across the repeated run.'
+      - name: Capture the Airflow and Mongo Express pages
+        continue-on-error: true
+        run: |
+          python3 -m pip install playwright
+          set -a
+          . ./.env
+          set +a
+          python3 - <<'PY'
+          import os
+          from shutil import which
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(executable_path=which("google-chrome"))
+              context = browser.new_context(viewport={"width": 1440, "height": 950}, http_credentials={
+                  "username": os.environ["FX_EXPRESS_USER"], "password": os.environ["FX_EXPRESS_PASSWORD"]
+              })
+              mongo = context.new_page()
+              mongo.goto("http://127.0.0.1:8081/db/currency_etl/exchange_rates", wait_until="networkidle")
+              mongo.get_by_text("exchange_rates", exact=True).first.wait_for(timeout=10000)
+              mongo.screenshot(path="evidence/mongo-express.png")
+              airflow = browser.new_page(viewport={"width": 1440, "height": 950})
+              airflow.goto("http://127.0.0.1:8080/dags/currency_exchange_etl/runs/manual__verify_repeat", wait_until="networkidle")
+              airflow.get_by_text("load_data_into_mongodb", exact=True).first.wait_for(timeout=10000)
+              airflow.screenshot(path="evidence/airflow.png")
+          PY
+      - name: Show service status on failure
+        if: failure()
+        run: |
+          docker ps -a
+          for service in mongodb mongo-express scheduler dag-processor api-server; do
+            container=$(docker ps -aq --filter "label=com.docker.compose.service=$service" | head -n 1)
+            if [ -n "$container" ]; then docker logs --tail 40 "$container"; fi
+          done
+      - name: Save verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: etl-run-evidence
+          path: |
+            evidence/*.json
+            evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 3
